@@ -121,6 +121,8 @@ button:active{transform:translateY(1px) scale(.99)}
 .row-meta{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px}
 .row-amt{font-weight:800;font-size:15.5px;white-space:nowrap;color:var(--ink)}
 .row-none{opacity:.65}
+.row-amt{display:flex;flex-direction:column;align-items:flex-end;gap:1px}
+.amt-sub{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.2px}
 .row-none .row-amt{color:var(--muted)}
 
 /* ---------- cards ---------- */
@@ -179,6 +181,7 @@ button:active{transform:translateY(1px) scale(.99)}
 .cb-i-date{color:var(--muted);flex:none;width:34px}
 .cb-i-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
 .cb-i-who{color:var(--muted);flex:none;font-size:11px}
+.cb-i-orig{flex:none;color:var(--muted);font-size:11px}
 .cb-i-amt{flex:none;font-weight:700}
 .cb-total{text-align:right;font-weight:800;color:var(--sea-d);margin-top:5px;font-size:13px}
 
@@ -506,7 +509,23 @@ const CATEGORIES = [
   {id:"loan",label:"借款／轉帳",icon:"🤝"},
 ];
 const catOf = id => CATEGORIES.find(c=>c.id===id) || CATEGORIES[5];
-const isLoan = e => e.category==="loan";   // 借款／轉帳：參與結算，但不計入總支出與支出比例
+const isLoan = e => e.category==="loan";
+/* 對照金額：外幣帳目 → 台幣(結算幣別)參考金額；結算幣別帳目 → 對應主要外幣金額（皆含刷卡手續費，與結算一致） */
+function refAmount(e){
+  const base=trip.baseCurrency; if(!base)return null;
+  const rates=trip.rates||{}, rb=rates[base]||1;
+  const feeF=e.method==="card"?(1+(trip.cardFee||0)/100):1;
+  const vBase=e.amount*feeF*(rates[e.currency]||0)/rb;
+  let target=base;
+  if(e.currency===base){
+    const cnt={};
+    trip.expenses.forEach(x=>{ if(x.currency!==base)cnt[x.currency]=(cnt[x.currency]||0)+1; });
+    target=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a])[0] || (clist().find(c=>c.code!==base)||{}).code;
+    if(!target||!rates[target])return null;
+  }
+  const val=target===base?vBase:vBase*rb/rates[target];
+  return {sym:csym(target),val:val};
+}   // 借款／轉帳：參與結算，但不計入總支出與支出比例
 const uid = () => Math.random().toString(36).slice(2,9);
 const fmt = n => Math.round(n).toLocaleString("en-US",{maximumFractionDigits:0});
 const esc = s => String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -843,7 +862,7 @@ function ledgerHTML(){
               :e.splitType==="equal"?`均分 ${(e.participants||[]).length} 人`
               :e.splitType==="shares"?"按比例":"指定金額"}</span></span>
           </span>
-          <span class="row-amt num">${csym(e.currency)} ${fmt(e.amount)}</span>
+          <span class="row-amt num"><span class="amt-main">${csym(e.currency)} ${fmt(e.amount)}</span>${(function(){const r=refAmount(e);return r?`<span class="amt-sub">≈ ${r.sym}${fmt(r.val)}</span>`:"";})()}</span>
         </button>
       </div>`;}).join("")}</div>`).join("");
 }
@@ -1089,6 +1108,7 @@ function settleHTML(){
         return '<div class="cb-item"><span class="cb-i-date">'+esc(d)+'</span>'
           +'<span class="cb-i-name">'+esc(x.desc||c.label)+'</span>'
           +'<span class="cb-i-who">'+mName(x.payerId)+'</span>'
+          +(x.currency!==trip.baseCurrency?'<span class="num cb-i-orig">'+csym(x.currency)+fmt(x.amount)+'</span>':'')
           +'<span class="num cb-i-amt">'+sym+fmt(it.v)+'</span></div>';
       }).join("");
       return '<div class="cb-row'+(open?' open':'')+'" data-cat="'+esc(cid)+'"><div class="cb-head" data-act="cb-toggle"><span class="cb-name"><span class="cb-arrow">▸</span> '+c.icon+' '+c.label+' <span class="cb-cnt">'+items.length+'筆</span></span>'
@@ -1101,6 +1121,21 @@ function settleHTML(){
       +'<div class="hint" style="text-align:right;margin-top:4px">點分類可看明細（不分帳、借款／轉帳不列入）</div></div>';
   }
 
+  const loans=trip.expenses.filter(isLoan).sort(function(a,b){return (a.date||"").localeCompare(b.date||"");});
+  let loanHTML="";
+  if(loans.length){
+    loanHTML='<div class="card"><div class="card-title">借款／轉帳</div>'
+      +loans.map(function(x){
+        const v=toBase(x.amount*factor(x),x.currency), d=(x.date||"").slice(5).replace("-","/");
+        return '<div class="cb-item"><span class="cb-i-date">'+esc(d)+'</span>'
+          +'<span class="cb-i-name">'+esc(x.desc||"借款／轉帳")+'</span>'
+          +'<span class="cb-i-who">'+mName(x.payerId)+' 付</span>'
+          +(x.currency!==trip.baseCurrency?'<span class="num cb-i-orig">'+csym(x.currency)+fmt(x.amount)+'</span>':'')
+          +'<span class="num cb-i-amt">'+sym+fmt(v)+'</span></div>';
+      }).join("")
+      +'<div class="hint" style="margin-top:8px">已計入結算，但不算在總支出與支出比例內。</div></div>';
+  }
+
   const balHTML=trip.members.map(function(m){
     const n=net[m.id]||0;
     return '<div class="bal"><span class="bal-name">'+esc(m.name)+'</span><span class="bal-nums">'
@@ -1110,6 +1145,7 @@ function settleHTML(){
 
   return '<div class="card"><div class="card-title">結算建議（以'+clabel(trip.baseCurrency)+'計）</div>'+txHTML+'</div>'
     +breakdown
+    +loanHTML
     +'<div class="card"><div class="card-title">每人明細</div>'+balHTML+'</div>'
     +'<button class="btn primary" data-act="export" style="width:100%;margin:4px 0 16px;font-size:16px;padding:16px;border-radius:16px">⬇︎ 匯出 Excel 報表</button>'
     +'<p class="hint" style="text-align:center;margin-bottom:16px">在 LINE／FB 內建瀏覽器可能無法存檔，建議用 Safari／Chrome 開啟</p>';
