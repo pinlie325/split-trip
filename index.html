@@ -503,8 +503,10 @@ const CATEGORIES = [
   {id:"fun",label:"門票娛樂",icon:"🎢"},
   {id:"shop",label:"購物",icon:"🛍️"},
   {id:"other",label:"其他",icon:"💡"},
+  {id:"loan",label:"借款／轉帳",icon:"🤝"},
 ];
 const catOf = id => CATEGORIES.find(c=>c.id===id) || CATEGORIES[5];
+const isLoan = e => e.category==="loan";   // 借款／轉帳：參與結算，但不計入總支出與支出比例
 const uid = () => Math.random().toString(36).slice(2,9);
 const fmt = n => Math.round(n).toLocaleString("en-US",{maximumFractionDigits:0});
 const esc = s => String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -761,7 +763,8 @@ function bindGate(){
 /* ----- 主畫面 ----- */
 function appHTML(){
   const {paid}=computeBalances(trip);
-  const total=Object.values(paid).reduce((s,v)=>s+v,0);
+  const total=computeBalances(Object.assign({},trip,{expenses:trip.expenses.filter(e=>!isLoan(e))}))
+    .paid; const totalSum=Object.values(total).reduce((s,v)=>s+v,0);
   let view="";
   if(tab==="ledger")view=ledgerHTML();
   else if(tab==="settle")view=settleHTML();
@@ -780,7 +783,7 @@ function appHTML(){
         </div>
       </div>
       <div class="hdr-total"><span>總支出</span>
-        <span class="num">${trip.baseCurrency?`${csym(trip.baseCurrency)} ${fmt(total)}`:'— 請先設定結算幣別'}</span></div>
+        <span class="num">${trip.baseCurrency?`${csym(trip.baseCurrency)} ${fmt(totalSum)}`:'— 請先設定結算幣別'}</span></div>
     </header>
     <main class="body">${view}</main>
     ${tab==="ledger"?`<button class="fab" data-act="add">＋ 記一筆</button>`:""}
@@ -833,7 +836,7 @@ function ledgerHTML(){
           <span class="row-handle" title="拖曳排序">⠿</span>
           <span class="row-ic">${c.icon}</span>
           <span class="row-mid">
-            <span class="row-desc">${esc(e.desc||c.label)}${none?` <span class="tag-none">不分帳</span>`:""}</span>
+            <span class="row-desc">${esc(e.desc||c.label)}${none?` <span class="tag-none">不分帳</span>`:""}${isLoan(e)?` <span class="tag-none">不計入支出</span>`:""}</span>
             ${e.note?`<span class="row-note">📄 ${esc(e.note)}</span>`:""}
             <span class="row-meta">${mName(e.payerId)} 付${e.method==="card"?" 💳":""} · ${
               none?"不計入分帳"
@@ -935,7 +938,7 @@ function bindLedger(){
 }
 
 /* ----- 結算輔助 ----- */
-const CAT_COLORS={food:"#e0894a",stay:"#3f9fb0",transport:"#6aa84f",fun:"#c0598f",shop:"#d9a441",other:"#8a8f98"};
+const CAT_COLORS={food:"#e0894a",stay:"#3f9fb0",transport:"#6aa84f",fun:"#c0598f",shop:"#d9a441",other:"#8a8f98",loan:"#b0b4bb"};
 function catColor(id){return CAT_COLORS[id]||"#8a8f98";}
 function avatarInitial(n){return String(n||"?").trim().charAt(0)||"?";}
 function splitLabel(e){return e.splitType==="none"?"不分帳":e.splitType==="equal"?"平均分":e.splitType==="shares"?"按比例":"指定金額";}
@@ -1059,7 +1062,7 @@ function settleHTML(){
   const factor=e=>e.method==="card"?(1+(trip.cardFee||0)/100):1;
   const toBase=(amt,cur)=>amt*(trip.rates[cur]||0)/(trip.rates[trip.baseCurrency]||1);
   const catTotals={}, catItems={}; let grand=0;
-  trip.expenses.forEach(e=>{ if(e.splitType==="none")return;
+  trip.expenses.forEach(e=>{ if(e.splitType==="none"||isLoan(e))return;
     const v=toBase(e.amount*factor(e),e.currency); catTotals[e.category]=(catTotals[e.category]||0)+v; grand+=v;
     (catItems[e.category]=catItems[e.category]||[]).push({e:e,v:v}); });
   const catRows=Object.entries(catTotals).sort((a,b)=>b[1]-a[1]);
@@ -1095,7 +1098,7 @@ function settleHTML(){
     }).join("");
     breakdown='<div class="card"><div class="card-title">支出比例</div>'+bars
       +'<div class="cb-total num">總計 '+sym+fmt(grand)+'</div>'
-      +'<div class="hint" style="text-align:right;margin-top:4px">點分類可看明細（不分帳的項目不列入）</div></div>';
+      +'<div class="hint" style="text-align:right;margin-top:4px">點分類可看明細（不分帳、借款／轉帳不列入）</div></div>';
   }
 
   const balHTML=trip.members.map(function(m){
