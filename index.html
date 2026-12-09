@@ -168,6 +168,18 @@ button:active{transform:translateY(1px) scale(.99)}
 .cb-val{color:var(--muted);font-weight:700;font-size:12.5px}
 .cb-track{height:9px;background:var(--line2);border-radius:6px;overflow:hidden}
 .cb-fill{height:100%;border-radius:6px;transition:width .5s var(--ease-out)}
+.cb-head{cursor:pointer;-webkit-tap-highlight-color:transparent}
+.cb-arrow{display:inline-block;color:var(--muted);font-size:11px;transition:transform .2s}
+.cb-row.open .cb-arrow{transform:rotate(90deg)}
+.cb-cnt{font-weight:600;font-size:11px;color:var(--muted);margin-left:2px}
+.cb-detail{display:none;margin-top:8px;padding:2px 0;border-top:1px dashed var(--line2)}
+.cb-row.open .cb-detail{display:block}
+.cb-item{display:flex;align-items:baseline;gap:8px;font-size:12px;padding:5px 0;border-bottom:1px solid var(--line2)}
+.cb-item:last-child{border-bottom:none}
+.cb-i-date{color:var(--muted);flex:none;width:34px}
+.cb-i-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.cb-i-who{color:var(--muted);flex:none;font-size:11px}
+.cb-i-amt{flex:none;font-weight:700}
 .cb-total{text-align:right;font-weight:800;color:var(--sea-d);margin-top:5px;font-size:13px}
 
 /* ---------- fab + nav ---------- */
@@ -797,6 +809,10 @@ function bindApp(){
   document.querySelectorAll('[data-act="leave"]').forEach(b=>b.onclick=()=>{
     localStorage.removeItem("split-code");trip=null;code=null;tab="ledger";gateMode="home";gateTrips=null;render();
   });
+  document.querySelectorAll('[data-act="cb-toggle"]').forEach(h=>h.onclick=()=>{
+    const row=h.closest('.cb-row'), id=row.dataset.cat;
+    openCats[id]=!openCats[id]; row.classList.toggle('open',!!openCats[id]);
+  });
   if(tab==="ledger")bindLedger();
   if(tab==="members")bindMembers();
   if(tab==="settings")bindSettings();
@@ -1030,6 +1046,7 @@ async function exportSettlement(){
 }
 
 /* ----- 結算 ----- */
+var openCats={};
 function settleHTML(){
   if(!trip.baseCurrency) return `<div class="card" style="text-align:center;padding:32px 16px">
     <div style="font-size:36px;margin-bottom:12px">💱</div>
@@ -1041,9 +1058,10 @@ function settleHTML(){
   const tx=settle(Object.assign({},net));
   const factor=e=>e.method==="card"?(1+(trip.cardFee||0)/100):1;
   const toBase=(amt,cur)=>amt*(trip.rates[cur]||0)/(trip.rates[trip.baseCurrency]||1);
-  const catTotals={}; let grand=0;
+  const catTotals={}, catItems={}; let grand=0;
   trip.expenses.forEach(e=>{ if(e.splitType==="none")return;
-    const v=toBase(e.amount*factor(e),e.currency); catTotals[e.category]=(catTotals[e.category]||0)+v; grand+=v; });
+    const v=toBase(e.amount*factor(e),e.currency); catTotals[e.category]=(catTotals[e.category]||0)+v; grand+=v;
+    (catItems[e.category]=catItems[e.category]||[]).push({e:e,v:v}); });
   const catRows=Object.entries(catTotals).sort((a,b)=>b[1]-a[1]);
 
   const txHTML = tx.length===0
@@ -1061,12 +1079,23 @@ function settleHTML(){
   if(grand>0){
     const bars=catRows.map(function(e){
       const cid=e[0], v=e[1], c=catOf(cid), pct=Math.round(v/grand*100);
-      return '<div class="cb-row"><div class="cb-head"><span class="cb-name">'+c.icon+' '+c.label+'</span>'
+      const open=!!openCats[cid];
+      const items=(catItems[cid]||[]).slice().sort(function(a,b){return (a.e.date||"").localeCompare(b.e.date||"");});
+      const detail=items.map(function(it){
+        const x=it.e, d=(x.date||"").slice(5).replace("-","/");
+        return '<div class="cb-item"><span class="cb-i-date">'+esc(d)+'</span>'
+          +'<span class="cb-i-name">'+esc(x.desc||c.label)+'</span>'
+          +'<span class="cb-i-who">'+mName(x.payerId)+'</span>'
+          +'<span class="num cb-i-amt">'+sym+fmt(it.v)+'</span></div>';
+      }).join("");
+      return '<div class="cb-row'+(open?' open':'')+'" data-cat="'+esc(cid)+'"><div class="cb-head" data-act="cb-toggle"><span class="cb-name"><span class="cb-arrow">▸</span> '+c.icon+' '+c.label+' <span class="cb-cnt">'+items.length+'筆</span></span>'
         +'<span class="num cb-val">'+sym+fmt(v)+' · '+pct+'%</span></div>'
-        +'<div class="cb-track"><div class="cb-fill" style="width:'+Math.max(pct,2)+'%;background:'+catColor(cid)+'"></div></div></div>';
+        +'<div class="cb-track"><div class="cb-fill" style="width:'+Math.max(pct,2)+'%;background:'+catColor(cid)+'"></div></div>'
+        +'<div class="cb-detail">'+detail+'</div></div>';
     }).join("");
     breakdown='<div class="card"><div class="card-title">支出比例</div>'+bars
-      +'<div class="cb-total num">總計 '+sym+fmt(grand)+'</div></div>';
+      +'<div class="cb-total num">總計 '+sym+fmt(grand)+'</div>'
+      +'<div class="hint" style="text-align:right;margin-top:4px">點分類可看明細（不分帳的項目不列入）</div></div>';
   }
 
   const balHTML=trip.members.map(function(m){
