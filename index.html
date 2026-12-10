@@ -147,6 +147,14 @@ button:active{transform:translateY(1px) scale(.99)}
 .bal{display:flex;justify-content:space-between;align-items:center;
   padding:13px 0;border-bottom:1px solid var(--line2)}
 .bal:last-child{border-bottom:none}
+.bal-wrap{border-bottom:1px solid var(--line2)}
+.bal-wrap:last-of-type{border-bottom:none}
+.bal-wrap .bal{border-bottom:none;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.bal-wrap.open .cb-arrow{transform:rotate(90deg)}
+.pd-list{display:none;padding:0 0 12px}
+.bal-wrap.open .pd-list{display:block}
+.pd-sec{display:flex;justify-content:space-between;font-size:12px;font-weight:800;color:var(--sea-d);margin:8px 0 2px}
+.pd-total{display:flex;justify-content:space-between;font-size:13px;font-weight:800;margin-top:8px;padding-top:7px;border-top:1px dashed var(--line2)}
 .bal-name{font-weight:700}
 .bal-nums{display:flex;flex-direction:column;align-items:flex-end;gap:3px}
 .bal-detail{font-size:11px;color:var(--muted)}
@@ -835,6 +843,10 @@ function bindApp(){
     const row=h.closest('.cb-row'), id=row.dataset.cat;
     openCats[id]=!openCats[id]; row.classList.toggle('open',!!openCats[id]);
   });
+  document.querySelectorAll('[data-act="bal-toggle"]').forEach(h=>h.onclick=()=>{
+    const w=h.closest('.bal-wrap'), id=w.dataset.mid;
+    openMems[id]=!openMems[id]; w.classList.toggle('open',!!openMems[id]);
+  });
   if(tab==="ledger")bindLedger();
   if(tab==="members")bindMembers();
   if(tab==="settings")bindSettings();
@@ -1068,7 +1080,7 @@ async function exportSettlement(){
 }
 
 /* ----- 結算 ----- */
-var openCats={};
+var openCats={}, openMems={};
 function settleHTML(){
   if(!trip.baseCurrency) return `<div class="card" style="text-align:center;padding:32px 16px">
     <div style="font-size:36px;margin-bottom:12px">💱</div>
@@ -1136,17 +1148,53 @@ function settleHTML(){
       +'<div class="hint" style="margin-top:8px">已計入結算，但不算在總支出與支出比例內。</div></div>';
   }
 
+  /* 每人實際支出細目：分帳分攤 + 不分帳自費（借款／轉帳不算支出） */
+  function personItems(mid){
+    const shared=[], own=[];
+    trip.expenses.forEach(function(x){
+      if(isLoan(x))return;
+      if(x.splitType==="none"){
+        if(x.payerId===mid) own.push({e:x,orig:x.amount,v:toBase(x.amount*factor(x),x.currency)});
+      }else{
+        const a=shareMap(x)[mid];
+        if(a>0) shared.push({e:x,orig:a,v:toBase(a*factor(x),x.currency)});
+      }
+    });
+    const byDate=function(a,b){return (a.e.date||"").localeCompare(b.e.date||"");};
+    shared.sort(byDate); own.sort(byDate);
+    return {shared:shared,own:own};
+  }
+  function itemRows(list){
+    return list.map(function(it){
+      const x=it.e, d=(x.date||"").slice(5).replace("-","/");
+      return '<div class="cb-item"><span class="cb-i-date">'+esc(d)+'</span>'
+        +'<span class="cb-i-name">'+esc(x.desc||catOf(x.category).label)+'</span>'
+        +(x.currency!==trip.baseCurrency?'<span class="num cb-i-orig">'+csym(x.currency)+fmt(it.orig)+'</span>':'')
+        +'<span class="num cb-i-amt">'+sym+fmt(it.v)+'</span></div>';
+    }).join("");
+  }
+  const sumOf=function(list){return list.reduce(function(t,it){return t+it.v;},0);};
   const balHTML=trip.members.map(function(m){
     const n=net[m.id]||0;
-    return '<div class="bal"><span class="bal-name">'+esc(m.name)+'</span><span class="bal-nums">'
+    const pi=personItems(m.id), sS=sumOf(pi.shared), sO=sumOf(pi.own), open=!!openMems[m.id];
+    const detail=
+      (pi.shared.length?'<div class="pd-sec">分帳分攤 <span class="num">'+sym+fmt(sS)+'</span></div>'+itemRows(pi.shared):'')
+      +(pi.own.length?'<div class="pd-sec">不分帳（自費） <span class="num">'+sym+fmt(sO)+'</span></div>'+itemRows(pi.own):'')
+      +(pi.shared.length||pi.own.length
+        ?'<div class="pd-total">實際支出合計 <span class="num">'+sym+fmt(sS+sO)+'</span></div>'
+        :'<div class="hint" style="padding:6px 0">沒有支出紀錄</div>');
+    return '<div class="bal-wrap'+(open?' open':'')+'" data-mid="'+esc(m.id)+'">'
+      +'<div class="bal" data-act="bal-toggle"><span class="bal-name"><span class="cb-arrow">▸</span> '+esc(m.name)+'</span><span class="bal-nums">'
       +'<span class="bal-detail num">付 '+sym+fmt(paid[m.id]||0)+' · 用 '+sym+fmt(spent[m.id]||0)+'</span>'
-      +'<span class="bal-net num '+(n>=0?"pos":"neg")+'">'+(n>=0?"應收 ":"應付 ")+sym+fmt(Math.abs(n))+'</span></span></div>';
+      +'<span class="bal-net num '+(n>=0?"pos":"neg")+'">'+(n>=0?"應收 ":"應付 ")+sym+fmt(Math.abs(n))+'</span></span></div>'
+      +'<div class="pd-list">'+detail+'</div></div>';
   }).join("");
 
   return '<div class="card"><div class="card-title">結算建議（以'+clabel(trip.baseCurrency)+'計）</div>'+txHTML+'</div>'
     +breakdown
     +loanHTML
-    +'<div class="card"><div class="card-title">每人明細</div>'+balHTML+'</div>'
+    +'<div class="card"><div class="card-title">每人明細</div>'+balHTML
+      +'<div class="hint" style="margin-top:6px">點成員可看實際支出細目（含不分帳自費；借款／轉帳不算支出，刷卡已含手續費）</div></div>'
     +'<button class="btn primary" data-act="export" style="width:100%;margin:4px 0 16px;font-size:16px;padding:16px;border-radius:16px">⬇︎ 匯出 Excel 報表</button>'
     +'<p class="hint" style="text-align:center;margin-bottom:16px">在 LINE／FB 內建瀏覽器可能無法存檔，建議用 Safari／Chrome 開啟</p>';
 }
