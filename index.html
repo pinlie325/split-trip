@@ -123,6 +123,8 @@ button:active{transform:translateY(1px) scale(.99)}
 .row-none{opacity:.65}
 .row-amt{display:flex;flex-direction:column;align-items:flex-end;gap:1px}
 .amt-sub{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.2px}
+.nofee-row{display:none;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--ink);margin:2px 2px 8px;cursor:pointer}
+.nofee-row input{width:18px;height:18px;accent-color:var(--sea-d)}
 .row-none .row-amt{color:var(--muted)}
 
 /* ---------- cards ---------- */
@@ -518,11 +520,12 @@ const CATEGORIES = [
 ];
 const catOf = id => CATEGORIES.find(c=>c.id===id) || CATEGORIES[5];
 const isLoan = e => e.category==="loan";
+const feeOf = (t,e) => (e.method==="card" && !e.noFee) ? (1+((t&&t.cardFee)||0)/100) : 1;   // 刷卡手續費倍率（勾選「不收手續費」則為 1）
 /* 對照金額：外幣帳目 → 台幣(結算幣別)參考金額；結算幣別帳目 → 對應主要外幣金額（皆含刷卡手續費，與結算一致） */
 function refAmount(e){
   const base=trip.baseCurrency; if(!base)return null;
   const rates=trip.rates||{}, rb=rates[base]||1;
-  const feeF=e.method==="card"?(1+(trip.cardFee||0)/100):1;
+  const feeF=feeOf(trip,e);
   const vBase=e.amount*feeF*(rates[e.currency]||0)/rb;
   let target=base;
   if(e.currency===base){
@@ -611,7 +614,7 @@ function computeBalances(t){
   t.expenses.forEach(e=>{
     if(e.splitType==="none")return;        // 不計入分帳：完全跳過
     if(net[e.payerId]===undefined)return;
-    const factor=e.method==="card"?(1+(t.cardFee||0)/100):1;  // 刷卡含手續費
+    const factor=feeOf(t,e);  // 刷卡含手續費（可個別免收）
     const v=toBase(e.amount*factor,e.currency);
     net[e.payerId]+=v; paid[e.payerId]+=v;
     const owes=shareMap(e);
@@ -869,7 +872,7 @@ function ledgerHTML(){
           <span class="row-mid">
             <span class="row-desc">${esc(e.desc||c.label)}${none?` <span class="tag-none">不分帳</span>`:""}${isLoan(e)?` <span class="tag-none">不計入支出</span>`:""}</span>
             ${e.note?`<span class="row-note">📄 ${esc(e.note)}</span>`:""}
-            <span class="row-meta">${mName(e.payerId)} 付${e.method==="card"?" 💳":""} · ${
+            <span class="row-meta">${mName(e.payerId)} 付${e.method==="card"?(e.noFee?" 💳免手續費":" 💳"):""} · ${
               none?"不計入分帳"
               :e.splitType==="equal"?`均分 ${(e.participants||[]).length} 人`
               :e.splitType==="shares"?"按比例":"指定金額"}</span></span>
@@ -997,7 +1000,7 @@ async function exportSettlement(){
   const mn=id=>(trip.members.find(m=>m.id===id)||{}).name||"?";
   const base=trip.baseCurrency;
   const baseSym=csym(base);
-  const factorOf=e=>e.method==="card"?(1+(trip.cardFee||0)/100):1;
+  const factorOf=e=>feeOf(trip,e);
   const toBase=(amt,cur)=>amt*(trip.rates[cur]||0)/(trip.rates[base]||1);
   toast("整理中…");
   const ok=await ensureXLSX();
@@ -1090,7 +1093,7 @@ function settleHTML(){
   const {net,paid,spent}=computeBalances(trip);
   const sym=csym(trip.baseCurrency);
   const tx=settle(Object.assign({},net));
-  const factor=e=>e.method==="card"?(1+(trip.cardFee||0)/100):1;
+  const factor=e=>feeOf(trip,e);
   const toBase=(amt,cur)=>amt*(trip.rates[cur]||0)/(trip.rates[trip.baseCurrency]||1);
   const catTotals={}, catItems={}; let grand=0;
   trip.expenses.forEach(e=>{ if(e.splitType==="none"||isLoan(e))return;
@@ -1476,6 +1479,7 @@ function openSheet(editing){
     payerId:editing?editing.payerId:(trip.members[0]||{}).id,
     splitType:editing?editing.splitType:"equal",
     method:editing?(editing.method||"cash"):"cash",
+    noFee:editing?!!editing.noFee:false,
     shares:editing&&editing.shares?Object.assign({},editing.shares):{},
     participants:editing?(editing.participants||[]).slice():trip.members.map(m=>m.id),
   };
@@ -1517,6 +1521,7 @@ function sheetHTML(editing,today){
       <button class="seg-btn ${form.method==="cash"?"on":""}" data-method="cash">💵 現金</button>
       <button class="seg-btn ${form.method==="card"?"on":""}" data-method="card">💳 刷卡</button>
     </div>
+    <label class="nofee-row" id="nofee-row"><input type="checkbox" id="s-nofee" ${form.noFee?"checked":""}/> 不收手續費（例如在台灣刷卡）</label>
     <div class="fee-note" id="fee-note"></div>
     <label class="lbl">怎麼分</label>
     <div class="seg seg-wrap" id="split-seg">${[["equal","平均分"],["shares","按比例"],["exact","指定金額"],["none","不分帳"]].map(([k,l])=>`
@@ -1557,7 +1562,7 @@ function splitAreaHTML(editing){
     <input class="inp num sm" inputmode="decimal" data-exact="${m.id}" placeholder="0" value="${editing&&editing.exact?(editing.exact[m.id]||""):""}" />
     <span class="unit">${csym(form.currency)}</span></div>`).join("")}</div>`;
 }
-function feeFactorForm(){ return form.method==="card"?(1+(trip.cardFee||0)/100):1; }
+function feeFactorForm(){ return feeOf(trip,{method:form.method,noFee:form.noFee}); }
 function updatePerPerson(){
   const el=document.getElementById("per-person"); if(!el)return;
   const amtEl=document.getElementById("s-amt");
@@ -1569,9 +1574,13 @@ function updatePerPerson(){
 }
 function updateFeeNote(){
   const el=document.getElementById("fee-note"); if(!el)return;
+  const nr=document.getElementById("nofee-row");
+  if(nr)nr.style.display=form.method==="card"?"flex":"none";
   const amtEl=document.getElementById("s-amt");
   const base=parseFloat(amtEl?amtEl.value:"")||0;
-  if(form.method==="card"&&(trip.cardFee||0)>0){
+  if(form.method==="card"&&form.noFee){
+    el.textContent="此筆不加收手續費"; el.style.display="block";
+  }else if(form.method==="card"&&(trip.cardFee||0)>0){
     const eff=base*(1+(trip.cardFee||0)/100);
     el.textContent=base>0
       ? `含 ${trip.cardFee}% 手續費，實際分攤 ${csym(form.currency)} ${fmt(eff)}`
@@ -1597,6 +1606,9 @@ function bindSheet(editing){
       amtEl.dispatchEvent(new Event("input"));
     };
   }
+  // 不收手續費勾選
+  const nf=document.getElementById("s-nofee");
+  if(nf)nf.onchange=()=>{ form.noFee=nf.checked; updateFeeNote(); updatePerPerson(); updateShareAmounts(); };
   // 付款方式
   document.querySelectorAll("[data-method]").forEach(b=>b.onclick=()=>{
     form.method=b.dataset.method;
@@ -1688,7 +1700,7 @@ function submitSheet(editing){
     note:(document.getElementById("s-note").value||"").trim(),
     amount:amt, currency:form.currency, category:form.category,
     date:document.getElementById("s-date").value,
-    payerId:form.payerId, splitType:form.splitType, method:form.method,
+    payerId:form.payerId, splitType:form.splitType, method:form.method, noFee:(form.method==="card"&&!!form.noFee),
     participants:form.splitType==="equal"?form.participants.slice():[],
     shares:form.splitType==="shares"?shares:{},
     exact:form.splitType==="exact"?exact:{},
