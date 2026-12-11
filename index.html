@@ -481,7 +481,8 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbxPdC5fAc5SLezN863VfJm7
 const GOOGLE_CLIENT_ID = '308401302175-l9ngu19857uc0j20lf0e5cggi794mrku.apps.googleusercontent.com';   // Google Cloud 專案 TripSplit
 const GOOGLE_API_KEY   = 'AIzaSyAs_FyFmbl4MVZuXy0XPgx0mfGpitiZiaI';   // 已限制：僅 Picker API、僅 pinlie325.github.io
 const GOOGLE_APP_ID    = '308401302175';   // Cloud 專案編號
-const DRIVE_MODE = !!(GOOGLE_CLIENT_ID && GOOGLE_API_KEY && GOOGLE_APP_ID);
+const ENABLE_DRIVE = false;   // 目前關閉：新旅程維持「6 碼代碼＋GAS」。要啟用 Google Drive 模式時改成 true
+const DRIVE_MODE = ENABLE_DRIVE && !!(GOOGLE_CLIENT_ID && GOOGLE_API_KEY && GOOGLE_APP_ID);
 
 
 /* ---------------------------- 常數 ---------------------------- */
@@ -1660,9 +1661,12 @@ function bindSettings(){
   });
   const mv=document.querySelector('[data-act="move-drive"]');
   if(mv)mv.onclick=async()=>{
-    if(!confirm("要把這本帳複製到你的 Google Drive 嗎？\n搬完後同行的人要用新的邀請連結重新加入。"))return;
-    mv.disabled=true; mv.textContent="搬移中…";
-    try{ const id=await moveToDrive(); render(); showInviteReminder(id); }
+    mv.disabled=true; mv.textContent="登入 Google…";
+    try{
+      await driveToken(true);   // 要在點擊後立刻開登入視窗，否則會被瀏覽器擋掉；所以先登入、再確認
+      if(!confirm("已登入 Google。要把這本帳複製到你的 Google Drive 嗎？\n搬完後同行的人要用新的邀請連結重新加入。")){ mv.disabled=false; mv.textContent="☁ 搬到我的 Google Drive"; return; }
+      mv.textContent="搬移中…";
+      const id=await moveToDrive(); render(); showInviteReminder(id); }
     catch(e){ mv.disabled=false; mv.textContent="☁ 搬到我的 Google Drive"; alert("搬移失敗："+(e&&e.message||e)); }
   };
   const dt=document.querySelector('[data-act="delete-trip"]');
