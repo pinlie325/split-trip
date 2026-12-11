@@ -123,6 +123,8 @@ button:active{transform:translateY(1px) scale(.99)}
 .row-none{opacity:.65}
 .row-amt{display:flex;flex-direction:column;align-items:flex-end;gap:1px}
 .amt-sub{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.2px}
+.auth-banner{position:fixed;top:0;left:50%;transform:translateX(-50%);width:100%;max-width:430px;background:#e0894a;color:#fff;
+  text-align:center;padding:9px 12px;font-size:13px;font-weight:700;z-index:90;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.2)}
 .nofee-row{display:none;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--ink);margin:2px 2px 8px;cursor:pointer}
 .nofee-row input{width:18px;height:18px;accent-color:var(--sea-d)}
 .row-none .row-amt{color:var(--muted)}
@@ -470,6 +472,18 @@ select.inp{margin-top:4px;-webkit-appearance:none;appearance:none;
 /* ============================================================== */
 const API_URL = 'https://script.google.com/macros/s/AKfycbxPdC5fAc5SLezN863VfJm7Ab5RsJTDmyxvBma-TlZ3pAS9TCMI5GBBPiHJ-LSObWWK/exec';
 
+/* ============================================================== */
+/*  Google Drive 個人雲端模式（選填）                                */
+/*  三個值都填好 → 新旅程改存在使用者自己的 Google Drive，           */
+/*  開發者的伺服器不碰任何使用者資料。留空 → 維持舊的 GAS 模式。       */
+/*  怎麼取得這三個值：請看「同行PAY-Google雲端設定教學.md」          */
+/* ============================================================== */
+const GOOGLE_CLIENT_ID = '858507297293-p944fmlrfdkm5aon3o60l47lb9naupl5.apps.googleusercontent.com';   // 沿用血壓血糖手冊的 Google Cloud 專案（同一個網域 pinlie325.github.io）
+const GOOGLE_API_KEY   = '';   // API 金鑰（Picker 用）← 唯一還要你貼的：在 Cloud 專案裡啟用 Picker API 後建立
+const GOOGLE_APP_ID    = '858507297293';   // Cloud 專案編號（就是用戶端 ID 開頭那串數字）
+const DRIVE_MODE = !!(GOOGLE_CLIENT_ID && GOOGLE_API_KEY && GOOGLE_APP_ID);
+
+
 /* ---------------------------- 常數 ---------------------------- */
 const DEFAULT_CURRENCIES = [
   {code:"TWD",symbol:"NT$",label:"台幣"},
@@ -507,6 +521,7 @@ function normalizeTrip(t){
   t.currencies.forEach(c=>{ if(typeof t.rates[c.code]!=="number") t.rates[c.code]=(c.code==="TWD"?1:1); });
   if(t.baseCurrency && !t.currencies.some(c=>c.code===t.baseCurrency)) t.baseCurrency=null;
   if(typeof t.cardFee!=="number") t.cardFee=1.5;
+  if(!t.deleted||typeof t.deleted!=="object") t.deleted={};
   return t;
 }
 const CATEGORIES = [
@@ -545,7 +560,7 @@ const esc = s => String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&
 let trip=null, code=null, tab="ledger";
 let sheetEditing=null, sheetOpen=false;
 let gateMode="home", gateName="", gateNames=["",""], gateErr="", gateTrips=null, manageMode=false, gateView=[];
-let sessionPin=null;
+let sessionPin=null, gatePrefill="";
 
 /* --------------------------- API 層 --------------------------- */
 async function api(payload){
@@ -557,10 +572,12 @@ async function apiList(){
   return (j&&j.trips)||[];
 }
 async function apiLoad(c){
+  if(isDriveCode(c)) return normalizeTrip(await driveRead(c));   // Drive 旅程：直接讀使用者的 Drive
   const j=await api({action:"load",code:c});
   return j?normalizeTrip(j.trip):null;
 }
 async function apiSave(t){
+  if(isDriveCode(t.code)) return driveSaveMerged(t);   // Drive 旅程：先合併再寫回，回傳合併後的版本
   try{ await api({action:"save",trip:t}); }catch(e){}
 }
 async function apiVerifyPin(pin){
@@ -572,6 +589,193 @@ async function apiDelete(c,secret){
   const j=await api({action:"delete",code:c,confirm:s.toUpperCase(),pin:s,token:token});
   return j&&j.ok;
 }
+
+
+/* ===================== Google Drive 存取層 ===================== */
+const DRIVE_SCOPE='https://www.googleapis.com/auth/drive.file';   // 只能碰「本 App 建立／使用者選取」的檔案
+const isDriveCode = c => typeof c==="string" && /^[A-Za-z0-9_-]{20,}$/.test(c);   // Drive 檔案 ID 很長，舊代碼只有 6 碼
+let gTok=null, gTokExp=0, gTokenClient=null, gAuthNeeded=false, gisPromise=null, pickerPromise=null;
+try{ const st=JSON.parse(sessionStorage.getItem("g-tok")||"null"); if(st&&st.e>Date.now()+60000){gTok=st.t;gTokExp=st.e;} }catch(e){}
+
+function loadScript(src){
+  return new Promise((res,rej)=>{
+    const el=document.createElement("script"); el.src=src; el.async=true;
+    el.onload=res; el.onerror=()=>rej(new Error("無法載入 "+src)); document.head.appendChild(el);
+  });
+}
+function ensureGis(){
+  if(!gisPromise) gisPromise=loadScript("https://accounts.google.com/gsi/client").then(()=>{
+    gTokenClient=google.accounts.oauth2.initTokenClient({client_id:GOOGLE_CLIENT_ID,scope:DRIVE_SCOPE,callback:()=>{}});
+  });
+  return gisPromise;
+}
+function ensurePicker(){
+  if(!pickerPromise) pickerPromise=loadScript("https://apis.google.com/js/api.js").then(()=>new Promise(r=>gapi.load("picker",r)));
+  return pickerPromise;
+}
+/* interactive=true：可跳出 Google 登入／同意視窗（要在使用者點擊後呼叫）；false：只嘗試靜默更新 */
+function driveToken(interactive){
+  if(gTok && Date.now()<gTokExp-60000) return Promise.resolve(gTok);
+  return ensureGis().then(()=>new Promise((resolve,reject)=>{
+    gTokenClient.callback=r=>{
+      if(r&&r.access_token){
+        gTok=r.access_token; gTokExp=Date.now()+(Number(r.expires_in)||3600)*1000; gAuthNeeded=false;
+        try{sessionStorage.setItem("g-tok",JSON.stringify({t:gTok,e:gTokExp}));}catch(e){}
+        resolve(gTok);
+      }else reject(new Error((r&&r.error)||"auth"));
+    };
+    gTokenClient.error_callback=err=>reject(new Error((err&&err.type)||"auth"));
+    gTokenClient.requestAccessToken({prompt:interactive?"":"none"});
+  }));
+}
+async function gfetch(url,opts){
+  if(gAuthNeeded && !(gTok&&Date.now()<gTokExp-60000)) throw new Error("auth");
+  let tok;
+  try{ tok=await driveToken(false); }catch(e){ gAuthNeeded=true; updateAuthBanner(); throw new Error("auth"); }
+  opts=opts||{}; opts.headers=Object.assign({},opts.headers,{Authorization:"Bearer "+tok});
+  const r=await fetch(url,opts);
+  if(r.status===401){ gTok=null; gAuthNeeded=true; updateAuthBanner(); throw new Error("auth"); }
+  return r;
+}
+async function driveCreate(t){
+  const b="pay"+uid()+uid();
+  const meta={name:"同行PAY-"+(t.name||"旅程")+".json",mimeType:"application/json"};
+  const body="--"+b+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+JSON.stringify(meta)
+    +"\r\n--"+b+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+JSON.stringify(t)+"\r\n--"+b+"--";
+  const r=await gfetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
+    {method:"POST",headers:{"Content-Type":"multipart/related; boundary="+b},body});
+  const j=await r.json(); if(!j.id) throw new Error("建立檔案失敗");
+  return j.id;
+}
+async function driveShare(id){   // 知道連結的人可編輯（和原本「知道代碼就能加入」同等）
+  const r=await gfetch("https://www.googleapis.com/drive/v3/files/"+id+"/permissions",
+    {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"anyone",role:"writer"})});
+  if(!r.ok) throw new Error("設定分享失敗（"+r.status+"）");
+}
+async function driveRead(id){
+  const r=await gfetch("https://www.googleapis.com/drive/v3/files/"+id+"?alt=media");
+  if(r.status===404||r.status===403){ const e=new Error("noaccess"); e.noaccess=true; throw e; }
+  if(!r.ok) throw new Error("讀取失敗（"+r.status+"）");
+  return r.json();
+}
+async function driveWrite(id,t){
+  const r=await gfetch("https://www.googleapis.com/upload/drive/v3/files/"+id+"?uploadType=media",
+    {method:"PATCH",headers:{"Content-Type":"application/json; charset=UTF-8"},body:JSON.stringify(t)});
+  if(!r.ok) throw new Error("寫入失敗（"+r.status+"）");
+}
+async function driveTrash(id){
+  const r=await gfetch("https://www.googleapis.com/drive/v3/files/"+id,
+    {method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({trashed:true})});
+  return r.ok;
+}
+/* 朋友分享的檔案：drive.file 權限要透過 Picker 讓使用者「選取」一次才能存取 */
+async function drivePick(id){
+  const tok=await driveToken(true); await ensurePicker();
+  return new Promise(resolve=>{
+    const view=new google.picker.DocsView().setFileIds(id);
+    new google.picker.PickerBuilder().addView(view).setOAuthToken(tok).setDeveloperKey(GOOGLE_API_KEY)
+      .setAppId(GOOGLE_APP_ID).setTitle("請選取朋友分享的旅程檔案，按「選取」")
+      .setCallback(d=>{
+        if(d.action===google.picker.Action.PICKED) resolve(true);
+        else if(d.action===google.picker.Action.CANCEL) resolve(false);
+      }).build().setVisible(true);
+  });
+}
+/* 合併：多人同時記帳時，不蓋掉彼此新增的帳目 */
+function mergeTrips(local,remote){
+  const lNewer=(local.updatedAt||0)>=(remote.updatedAt||0);
+  const newer=lNewer?local:remote, older=lNewer?remote:local;
+  const out=Object.assign({},older,newer);
+  const del={}; [remote.deleted||{},local.deleted||{}].forEach(d=>Object.keys(d).forEach(k=>{del[k]=Math.max(del[k]||0,d[k]||0);}));
+  const best={};
+  (newer.expenses||[]).concat(older.expenses||[]).forEach(e=>{
+    const cur=best[e.id]; if(!cur||(e.ts||0)>(cur.ts||0)) best[e.id]=e;   // 同編號取較新；同時間則保留 newer 先出現的那份
+  });
+  const keep=e=>best[e.id]===e && !(del[e.id]!==undefined && del[e.id]>=(e.ts||0));
+  const newerIds={}; (newer.expenses||[]).forEach(e=>newerIds[e.id]=true);
+  const olderOnly=(older.expenses||[]).filter(e=>!newerIds[e.id]&&keep(e));
+  out.expenses=olderOnly.concat((newer.expenses||[]).map(e=>best[e.id]).filter(e=>!(del[e.id]!==undefined&&del[e.id]>=(e.ts||0))));
+  out.deleted=del;
+  return out;
+}
+async function driveSaveMerged(t){
+  try{
+    let merged=t;
+    try{ const remote=normalizeTrip(await driveRead(t.code)); merged=mergeTrips(t,remote); }
+    catch(e){ if(!e.noaccess) throw e; }
+    merged.code=t.code; merged.updatedAt=Date.now();
+    await driveWrite(t.code,merged);
+    return merged;
+  }catch(e){
+    if(e.message==="auth") updateAuthBanner(); else toast("同步到 Google Drive 失敗，稍後會再試");
+    return null;
+  }
+}
+/* 本機旅程清單（沒有任何中央伺服器，各人只記自己有的旅程） */
+function regGet(){ try{return JSON.parse(localStorage.getItem("trip-registry")||"[]");}catch(e){return [];} }
+function regPut(t){
+  const l=regGet().filter(x=>x.code!==t.code);
+  l.unshift({code:t.code,name:t.name,members:(t.members||[]).length});
+  try{localStorage.setItem("trip-registry",JSON.stringify(l));}catch(e){}
+}
+function regDel(c){ try{localStorage.setItem("trip-registry",JSON.stringify(regGet().filter(x=>x.code!==c)));}catch(e){} }
+function inviteLink(id){ return location.href.split("#")[0].split("?")[0]+"#join="+id; }
+function parseJoinInput(str){
+  str=(str||"").trim();
+  const m=str.match(/[#?&]join=([A-Za-z0-9_-]{20,})/);
+  if(m) return {drive:m[1]};
+  if(isDriveCode(str)) return {drive:str};
+  return {legacy:str.toUpperCase()};
+}
+/* 登入過期提示（需使用者點一下才能重新登入） */
+function updateAuthBanner(){
+  let el=document.getElementById("auth-banner");
+  const need=DRIVE_MODE && gAuthNeeded && trip && isDriveCode(code);
+  if(!need){ if(el)el.remove(); return; }
+  if(!el){
+    el=document.createElement("div"); el.id="auth-banner"; el.className="auth-banner";
+    el.textContent="Google 登入已過期，點這裡重新登入以繼續同步";
+    el.onclick=()=>{ driveToken(true).then(()=>{gAuthNeeded=false;updateAuthBanner();poll();}).catch(()=>toast("登入失敗，請再試一次")); };
+    document.body.appendChild(el);
+  }
+}
+/* 進入／加入／建立 Drive 旅程 */
+async function openDriveTrip(id){
+  await driveToken(true);
+  let t=null;
+  try{ t=await apiLoad(id); }
+  catch(e){
+    if(!e.noaccess) throw e;
+    if(!(await drivePick(id))) return false;
+    t=await apiLoad(id);
+  }
+  trip=t; code=id; tab="ledger"; regPut(t);
+  try{localStorage.setItem("split-code",id);}catch(e){}
+  render(); return true;
+}
+async function createDriveTrip(name,members){
+  await driveToken(true);
+  const t=newTrip("pending",name,members);
+  const id=await driveCreate(t);
+  t.code=id;
+  await driveShare(id);
+  await driveWrite(id,t);
+  try{localStorage.setItem("owner:"+id,"1");}catch(e){}
+  trip=t; code=id; tab="ledger"; regPut(t);
+  try{localStorage.setItem("split-code",id);}catch(e){}
+  return id;
+}
+async function moveToDrive(){   // 舊版（GAS）旅程 → 複製到自己的 Drive
+  const copy=JSON.parse(JSON.stringify(trip)); delete copy.ownerToken;
+  await driveToken(true);
+  const id=await driveCreate(copy); copy.code=id;
+  await driveShare(id); await driveWrite(id,copy);
+  try{localStorage.setItem("owner:"+id,"1");}catch(e){}
+  trip=copy; code=id; regPut(copy);
+  try{localStorage.setItem("split-code",id);}catch(e){}
+  return id;
+}
+if(DRIVE_MODE){ ensureGis().catch(()=>{}); ensurePicker().catch(()=>{}); }   // 先載入，點按時才不會被瀏覽器擋彈窗
 
 function newTrip(c,name,members){
   return {code:c,name:name||"我們的旅程",baseCurrency:null,
@@ -588,7 +792,8 @@ async function save(next){
   next.updatedAt = Date.now();
   trip = next;
   render();                 // 樂觀更新：先更新畫面
-  await apiSave(next);       // 再寫雲端
+  const merged=await apiSave(next);       // 再寫雲端（Drive 旅程會回傳與他人合併後的版本）
+  if(merged && merged.code===code && trip===next && !sheetOpen){ trip=normalizeTrip(merged); render(); }
   setTimeout(poll, 1500);    // 稍後校正
 }
 
@@ -649,6 +854,7 @@ function render(){
   if(!trip){ root.innerHTML=gateHTML(); bindGate(); return; }
   root.innerHTML=appHTML();
   bindApp();
+  updateAuthBanner();
 }
 
 function setupHTML(){
@@ -666,7 +872,8 @@ function gateHTML(){
     let listBlock;
     if(gateTrips===null)listBlock=`<p class="hint" style="text-align:center">讀取旅程中…</p>`;
     else{
-      gateView = manageMode ? gateTrips : gateTrips.filter(t=>isMine(t.code));
+      const driveView = (DRIVE_MODE && !manageMode) ? regGet().map(e=>({code:e.code,name:e.name,members:e.members,drive:true})) : [];
+      gateView = manageMode ? gateTrips : driveView.concat(gateTrips.filter(t=>isMine(t.code)));
       const heading = manageMode ? `全部旅程（${gateView.length}）` : `我的旅程（${gateView.length}）`;
       if(gateView.length===0 && !manageMode){
         listBlock=`<div class="trip-list"><div class="list-head">
@@ -682,7 +889,7 @@ function gateHTML(){
         ${gateView.map((t,i)=>{const own=isOwner(t.code);return `<div class="trip-item ${manageMode?"managing":""}">
           <button class="ti-tap" data-open="${i}">
             <span class="ti-main"><span class="ti-name">${esc(t.name)}${own?` <span class="tag-own">我建立</span>`:""}</span>
-            <span class="ti-meta">${manageMode?`代碼 ${esc(t.code)} · `:""}${t.members} 人</span>
+            <span class="ti-meta">${manageMode?`代碼 ${esc(t.code)} · `:""}${t.drive?"☁ Drive · ":""}${t.members} 人</span>
             ${manageMode&&t.memberNames&&t.memberNames.length?`<span class="ti-members">👥 ${t.memberNames.map(esc).join("、")}</span>`:""}</span>
             <span class="ti-go">${manageMode?"📋":"→"}</span>
           </button>
@@ -693,12 +900,13 @@ function gateHTML(){
     }
     inner=`
       <button class="btn primary" data-g="create">➕ 建立新旅程</button>
-      <button class="btn ghost" data-g="join">🔑 用代碼加入</button>
+      <button class="btn ghost" data-g="join">${DRIVE_MODE?"🔑 用邀請連結／代碼加入":"🔑 用代碼加入"}</button>
+      ${DRIVE_MODE?`<p class="hint" style="text-align:center;margin:-2px 0 10px">☁ 新旅程會存在你自己的 Google Drive</p>`:""}
       ${listBlock}`;
   }else if(gateMode==="join"){
     inner=`
-      <label class="lbl">旅程代碼</label>
-      <input class="inp big" id="g-code" placeholder="例如 AB12CD" autocomplete="off" />
+      <label class="lbl">${DRIVE_MODE?"邀請連結（或舊版旅程代碼）":"旅程代碼"}</label>
+      <input class="inp big" id="g-code" placeholder="${DRIVE_MODE?"貼上朋友傳給你的連結":"例如 AB12CD"}" autocomplete="off" value="${esc(gatePrefill)}" />
       ${gateErr?`<div class="err">${esc(gateErr)}</div>`:""}
       <button class="btn primary" data-g="do-join">加入</button>
       <button class="btn ghost" data-g="home">返回</button>`;
@@ -733,6 +941,11 @@ function bindGate(){
   document.querySelectorAll("[data-open]").forEach(b=>b.onclick=async()=>{
     const t=gateView[+b.dataset.open]; if(!t)return;
     if(manageMode){ copyText(t.code); return; }   // 管理者模式：點一下複製代碼
+    if(t.drive){
+      b.disabled=true;
+      try{ await openDriveTrip(t.code); }catch(e){ alert("連線 Google Drive 失敗："+(e&&e.message||e)); }
+      b.disabled=false; return;
+    }
     if(!isOwner(t.code)){
       const input=prompt(`請輸入「${t.name}」的代碼以進入：`);
       if(input===null)return;
@@ -765,8 +978,19 @@ function bindGate(){
     }
     else if(g==="more"){readGateNames();gateNames.push("");render();}
     else if(g==="do-join"){
-      const c=(document.getElementById("g-code").value||"").trim().toUpperCase();
-      if(!c)return;
+      const raw=(document.getElementById("g-code").value||"").trim();
+      if(!raw)return;
+      const pj=DRIVE_MODE?parseJoinInput(raw):{legacy:raw.toUpperCase()};
+      if(pj.drive){
+        b.disabled=true; b.textContent="連線中…";
+        try{
+          const ok=await openDriveTrip(pj.drive);
+          if(!ok){gateErr="已取消，沒有加入。";gatePrefill=pj.drive;}
+          else gatePrefill="";
+        }catch(e){gateErr="加入失敗："+(e&&e.message||e);gatePrefill=pj.drive;}
+        render(); return;
+      }
+      const c=pj.legacy;
       const t=await apiLoad(c);
       if(t){trip=t;code=c;markMine(c);localStorage.setItem("split-code",c);render();}
       else{gateErr="找不到這個代碼，請確認後再試。";render();}
@@ -778,6 +1002,14 @@ function bindGate(){
       if(!name){gateErr="請先輸入旅程名稱。";render();return;}
       if(m.length<2){gateErr="請至少輸入兩位成員。";render();return;}
       gateErr="";
+      if(DRIVE_MODE){
+        b.disabled=true; b.textContent="建立中…";
+        try{
+          const id=await createDriveTrip(name,m);
+          gateName="";
+          render(); showInviteReminder(id); return;
+        }catch(e){ gateErr="建立失敗："+(e&&e.message||e); render(); return; }
+      }
       const c=Math.random().toString(36).slice(2,6).toUpperCase()+Math.random().toString(36).slice(2,4).toUpperCase();
       const ownerToken=uid()+uid()+uid();
       const t=newTrip(c,name,m); t.ownerToken=ownerToken;
@@ -805,7 +1037,7 @@ function appHTML(){
       <div class="hdr-row">
         <div>
           <div class="hdr-name" id="hdr-name-display" title="點一下修改名稱" style="cursor:pointer" data-act="edit-name">${esc(trip.name)} ✏️</div>
-          <div class="hdr-sub">代碼 <b>${esc(trip.code)}</b> · ${trip.members.length} 人</div>
+          <div class="hdr-sub">${isDriveCode(trip.code)?"☁ 存在 Google Drive":`代碼 <b>${esc(trip.code)}</b>`} · ${trip.members.length} 人</div>
         </div>
         <div class="hdr-btns">
           <button class="leave" data-act="refresh">↻ 更新</button>
@@ -952,6 +1184,7 @@ function bindLedger(){
         const desc=exp?exp.desc||'此筆帳目':'此筆帳目';
         if(confirm(`確定刪除「${desc}」？`)){
           trip.expenses=trip.expenses.filter(x=>x.id!==eid);
+          trip.deleted=Object.assign({},trip.deleted,{[eid]:Date.now()});
           save(trip);
         } else {
           row.style.transform=''; el.classList.remove('swiping');
@@ -1307,13 +1540,20 @@ function settingsHTML(){
     </div>
     <p class="hint">記帳選「刷卡」時，金額會自動加上這個百分比一起分攤（現金則照原價）。</p>
   </div>
-  <div class="card"><div class="card-title">分享給同行的人</div>
+  ${isDriveCode(trip.code)?`<div class="card"><div class="card-title">分享給同行的人</div>
+    <p class="hint" style="margin-top:0">把邀請連結傳給同行的人。對方用自己的 Google 帳號開啟連結，按一次「選取」授權，就能一起記同一本帳。帳本檔案存放在建立者的 Google Drive。</p>
+    <div class="code-box" style="word-break:break-all"><span style="font-size:12px;font-weight:700;color:var(--sea-dd)">${esc(inviteLink(trip.code))}</span></div>
+    <button class="btn primary" data-copy="link">🔗 複製邀請連結</button>
+  </div>`:`<div class="card"><div class="card-title">分享給同行的人</div>
     <p class="hint" style="margin-top:0">把代碼或網頁連結傳給家人，他們選「🔑 用代碼加入」輸入代碼，就能一起記同一本帳。</p>
     <div class="code-box"><span class="code-big num">${esc(trip.code)}</span></div>
     <button class="btn primary" data-copy="code">📋 按此複製代碼</button>
     <button class="btn ghost" data-copy="link">🔗 複製網頁連結</button>
     <button class="btn ghost" data-copy="both">📨 複製代碼＋連結</button>
-  </div>
+  </div>${DRIVE_MODE?`<div class="card"><div class="card-title">搬到我的 Google Drive</div>
+    <p class="hint" style="margin-top:0">把這本帳複製到你自己的 Google Drive，之後資料就存在你的雲端，不再放在開發者的伺服器。搬完要請同行的人改用新的邀請連結加入。</p>
+    <button class="btn ghost" data-act="move-drive">☁ 搬到我的 Google Drive</button>
+  </div>`:""}`}
   <div class="card"><div class="card-title">工具</div>
     <button class="btn ghost" data-act="reload">↻ 重新整理（載入最新資料／版本）</button>
     <div class="howto">
@@ -1330,8 +1570,13 @@ function settingsHTML(){
   </div>
   <div class="card"><div class="card-title">關於這個旅程</div>
     <button class="btn ghost" data-act="leave">⇄ 切換到其他旅程</button>
-    <button class="btn danger" data-act="delete-trip">🗑 刪除這個旅程</button>
-    <p class="hint">建立者／知道代碼的人：輸入本旅程代碼（${esc(trip.code)}）即可刪除。刪除後會移到雲端垃圾桶。</p>
+    ${isDriveCode(trip.code)?(isOwner(trip.code)
+      ?`<button class="btn danger" data-act="delete-trip">🗑 刪除旅程（移到我的 Drive 垃圾桶）</button>
+        <p class="hint">你是建立者，刪除後帳本檔案會進你 Google Drive 的垃圾桶，所有人都無法再開啟。</p>`
+      :`<button class="btn danger" data-act="delete-trip">🚪 離開這個旅程</button>
+        <p class="hint">只會從這台裝置的清單移除，帳本仍在建立者的 Drive，之後可用邀請連結再加入。</p>`)
+    :`<button class="btn danger" data-act="delete-trip">🗑 刪除這個旅程</button>
+    <p class="hint">建立者／知道代碼的人：輸入本旅程代碼（${esc(trip.code)}）即可刪除。刪除後會移到雲端垃圾桶。</p>`}
   </div>`;
 }
 function bindSettings(){
@@ -1408,12 +1653,30 @@ function bindSettings(){
   document.querySelectorAll("[data-copy]").forEach(b=>b.onclick=()=>{
     const url=location.href.split("#")[0];
     let text=trip.code;
-    if(b.dataset.copy==="link")text=url;
+    if(isDriveCode(trip.code))text=inviteLink(trip.code);
+    else if(b.dataset.copy==="link")text=url;
     else if(b.dataset.copy==="both")text=`一起記帳吧！打開 ${url}\n選「用代碼加入」，輸入代碼：${trip.code}`;
     copyText(text);
   });
+  const mv=document.querySelector('[data-act="move-drive"]');
+  if(mv)mv.onclick=async()=>{
+    if(!confirm("要把這本帳複製到你的 Google Drive 嗎？\n搬完後同行的人要用新的邀請連結重新加入。"))return;
+    mv.disabled=true; mv.textContent="搬移中…";
+    try{ const id=await moveToDrive(); render(); showInviteReminder(id); }
+    catch(e){ mv.disabled=false; mv.textContent="☁ 搬到我的 Google Drive"; alert("搬移失敗："+(e&&e.message||e)); }
+  };
   const dt=document.querySelector('[data-act="delete-trip"]');
   if(dt)dt.onclick=async()=>{
+    if(isDriveCode(trip.code)){
+      const c=trip.code, own=isOwner(c);
+      if(!confirm(own?`刪除「${trip.name}」？\n帳本檔案會移到你 Google Drive 的垃圾桶，所有人都無法再開啟。`:`離開「${trip.name}」？\n只會從這台裝置移除。`))return;
+      dt.disabled=true;
+      if(own){ try{ const ok=await driveTrash(c); if(!ok){dt.disabled=false;alert("刪除失敗，請稍後再試。");return;} }catch(e){dt.disabled=false;alert("刪除失敗，請先重新登入 Google 再試。");return;} }
+      regDel(c); try{localStorage.removeItem("owner:"+c);}catch(e){}
+      if(localStorage.getItem("split-code")===c)localStorage.removeItem("split-code");
+      trip=null; code=null; tab="ledger"; gateMode="home"; gateTrips=null; manageMode=false;
+      toast(own?"已刪除":"已離開"); render(); return;
+    }
     const input=prompt(`刪除「${trip.name}」，請輸入本旅程代碼確認：`);
     if(input===null||!input.trim())return;
     const c=trip.code;
@@ -1450,6 +1713,23 @@ function toast(msg){
   el.textContent=msg;el.classList.add("show");
   clearTimeout(toastTimer);
   toastTimer=setTimeout(()=>el.classList.remove("show"),1600);
+}
+function showInviteReminder(id){
+  const link=inviteLink(id);
+  const wrap=document.createElement("div");
+  wrap.className="modal-wrap";
+  wrap.innerHTML=`<div class="modal">
+    <div class="modal-ic">🎉</div>
+    <div class="modal-h">旅程建立成功！</div>
+    <p class="modal-p">帳本存在你自己的 Google Drive。把這個邀請連結傳給同行的人，對方用自己的 Google 帳號開啟，按一次「選取」就能一起記帳：</p>
+    <div class="code-box" style="word-break:break-all"><span style="font-size:12px;font-weight:700;color:var(--sea-dd)">${esc(link)}</span></div>
+    <button class="btn primary" id="mr-copy">🔗 複製邀請連結</button>
+    <button class="btn ghost" id="mr-ok">開始記帳</button>
+  </div>`;
+  document.body.appendChild(wrap);
+  wrap.querySelector("#mr-copy").onclick=()=>copyText(link);
+  wrap.querySelector("#mr-ok").onclick=()=>wrap.remove();
+  wrap.onclick=e=>{if(e.target===wrap)wrap.remove();};
 }
 function showCodeReminder(c){
   const wrap=document.createElement("div");
@@ -1646,7 +1926,7 @@ function bindSheet(editing){
   // 刪除 / 儲存
   document.querySelectorAll('[data-s="close"]').forEach(b=>b.onclick=closeSheet);
   const del=document.querySelector('[data-s="delete"]');
-  if(del)del.onclick=()=>{save(Object.assign({},trip,{expenses:trip.expenses.filter(x=>x.id!==editing.id)}));closeSheet();};
+  if(del)del.onclick=()=>{save(Object.assign({},trip,{expenses:trip.expenses.filter(x=>x.id!==editing.id),deleted:Object.assign({},trip.deleted,{[editing.id]:Date.now()})}));closeSheet();};
   document.querySelector('[data-s="save"]').onclick=()=>submitSheet(editing);
 }
 function bindSplit(editing){
@@ -1695,7 +1975,7 @@ function submitSheet(editing){
   if(form.splitType==="shares")trip.members.forEach(m=>{const v=Number(form.shares[m.id])||0;if(v>0)shares[m.id]=v;});
   if(form.splitType==="exact")document.querySelectorAll("[data-exact]").forEach(i=>exact[i.dataset.exact]=i.value);
   const exp={
-    id:editing?editing.id:uid(),
+    id:editing?editing.id:uid(), ts:Date.now(),
     desc:(document.getElementById("s-desc").value||"").trim(),
     note:(document.getElementById("s-note").value||"").trim(),
     amount:amt, currency:form.currency, category:form.category,
@@ -1713,6 +1993,7 @@ function submitSheet(editing){
 /* --------------------------- 同步輪詢 --------------------------- */
 async function poll(){
   if(!code||sheetOpen)return;        // 編輯中暫不覆蓋
+  if(isDriveCode(code)&&gAuthNeeded)return;   // Drive 登入過期：等使用者重新登入
   const cur=code;                    // 記住這次輪詢針對的旅程
   try{
     const remote=await apiLoad(cur);
@@ -1724,9 +2005,19 @@ setInterval(poll,6000);
 
 /* --------------------------- 啟動 ----------------------------- */
 (async function(){
+  // 邀請連結 #join=檔案ID：打開後直接帶到「加入」頁
+  const hm=(location.hash||"").match(/join=([A-Za-z0-9_-]{20,})/);
+  if(DRIVE_MODE && hm){ gateMode="join"; gatePrefill=hm[1]; try{history.replaceState(null,"",location.pathname+location.search);}catch(e){} }
   const saved=localStorage.getItem("split-code");
-  if(saved&&API_URL.indexOf("貼上")<0){
-    try{const t=await apiLoad(saved);if(t){trip=t;code=saved;markMine(saved);}}catch(e){}
+  if(saved&&API_URL.indexOf("貼上")<0&&!(DRIVE_MODE&&hm)){
+    if(isDriveCode(saved)){
+      // Drive 旅程：瀏覽器還記得登入就自動進入，否則回到清單，點旅程時再登入
+      if(DRIVE_MODE&&gTok&&Date.now()<gTokExp-60000){
+        try{const t=await apiLoad(saved);if(t){trip=t;code=saved;}}catch(e){}
+      }
+    }else{
+      try{const t=await apiLoad(saved);if(t){trip=t;code=saved;markMine(saved);}}catch(e){}
+    }
   }
   render();
 })();
