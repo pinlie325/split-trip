@@ -478,9 +478,9 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbxPdC5fAc5SLezN863VfJm7
 /*  開發者的伺服器不碰任何使用者資料。留空 → 維持舊的 GAS 模式。       */
 /*  怎麼取得這三個值：請看「同行PAY-Google雲端設定教學.md」          */
 /* ============================================================== */
-const GOOGLE_CLIENT_ID = '858507297293-p944fmlrfdkm5aon3o60l47lb9naupl5.apps.googleusercontent.com';   // 沿用血壓血糖手冊的 Google Cloud 專案（同一個網域 pinlie325.github.io）
-const GOOGLE_API_KEY   = '';   // API 金鑰（Picker 用）← 唯一還要你貼的：在 Cloud 專案裡啟用 Picker API 後建立
-const GOOGLE_APP_ID    = '858507297293';   // Cloud 專案編號（就是用戶端 ID 開頭那串數字）
+const GOOGLE_CLIENT_ID = '308401302175-l9ngu19857uc0j20lf0e5cggi794mrku.apps.googleusercontent.com';   // Google Cloud 專案 TripSplit
+const GOOGLE_API_KEY   = 'AIzaSyAs_FyFmbl4MVZuXy0XPgx0mfGpitiZiaI';   // 已限制：僅 Picker API、僅 pinlie325.github.io
+const GOOGLE_APP_ID    = '308401302175';   // Cloud 專案編號
 const DRIVE_MODE = !!(GOOGLE_CLIENT_ID && GOOGLE_API_KEY && GOOGLE_APP_ID);
 
 
