@@ -1188,6 +1188,7 @@ function bindApp(){
   if(act("add"))act("add").onclick=()=>openSheet(null);
   if(act("refresh"))act("refresh").onclick=poll;
   if(act("export"))act("export").onclick=exportSettlement;
+  if(act("export-img"))act("export-img").onclick=exportImage;
   // 點標題直接改名
   if(act("edit-name"))act("edit-name").onclick=()=>{
     const cur=trip.name;
@@ -1441,6 +1442,102 @@ async function exportSettlement(){
   toast("已下載 CSV（可用 Excel 開啟）");
 }
 
+
+/* ----- 圖片報表（Canvas 直接繪製，不需外部套件） ----- */
+async function exportImage(){
+  if(!trip.baseCurrency){toast("請先設定結算幣別");return;}
+  toast("產生圖片中…");
+  const {net,paid,spent}=computeBalances(trip);
+  const tx=settle(Object.assign({},net));
+  const sym=csym(trip.baseCurrency);
+  const toBase=(amt,cur)=>amt*(trip.rates[cur]||0)/(trip.rates[trip.baseCurrency]||1);
+  const catT={}; let grand=0;
+  trip.expenses.forEach(e=>{ if(e.splitType==="none"||isLoan(e))return;
+    const v=toBase(e.amount*feeOf(trip,e),e.currency); catT[e.category]=(catT[e.category]||0)+v; grand+=v; });
+  const cats=Object.entries(catT).sort((a,b)=>b[1]-a[1]);
+  const mn=id=>(trip.members.find(m=>m.id===id)||{}).name||"?";
+  const W=750, PAD=36, SC=2;
+  const FONT='"Noto Sans TC","PingFang TC","Microsoft JhengHei","Heiti TC",sans-serif';
+  const cv=document.createElement("canvas"); const ctx=cv.getContext("2d");
+  const C={bg:"#f4f7f6",card:"#ffffff",ink:"#1d2b29",mute:"#7a8a87",line:"#e3ebe9",pos:"#0d8a62",neg:"#d9534f",brand:"#0f6b5c",brand2:"#16897a"};
+  function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+  function txt(t,x,y,size,color,weight,align){ctx.font=(weight||400)+" "+size+"px "+FONT;ctx.fillStyle=color;ctx.textAlign=align||"left";ctx.textBaseline="middle";ctx.fillText(t,x,y);}
+  function fit(t,maxW,size,weight){ctx.font=(weight||400)+" "+size+"px "+FONT;if(ctx.measureText(t).width<=maxW)return t;while(t.length>1&&ctx.measureText(t+"…").width>maxW)t=t.slice(0,-1);return t+"…";}
+  function draw(on){
+    let y=0;
+    if(on){const g=ctx.createLinearGradient(0,0,W,200);g.addColorStop(0,C.brand);g.addColorStop(1,C.brand2);ctx.fillStyle=g;ctx.fillRect(0,0,W,210);}
+    if(on){txt(fit(trip.name||"旅程",W-PAD*2,38,700),PAD,60,38,"#fff",700);
+      const ds=trip.expenses.map(e=>e.date).filter(Boolean).sort();
+      const rng=ds.length?ds[0].replace(/-/g,"/")+(ds.length>1&&ds[ds.length-1]!==ds[0]?" – "+ds[ds.length-1].slice(5).replace("-","/"):""):"";
+      txt("同行PAY 結算報表"+(rng?"  ·  "+rng:"")+"  ·  "+trip.members.length+" 人",PAD,104,20,"rgba(255,255,255,.82)",400);
+      txt("總支出",PAD,160,22,"rgba(255,255,255,.82)",500);
+      txt(sym+" "+fmt(grand),W-PAD,160,48,"#fff",700,"right");}
+    y=240;
+    function card(title,h){ if(on){ctx.shadowColor="rgba(20,60,50,.08)";ctx.shadowBlur=14;ctx.shadowOffsetY=3;ctx.fillStyle=C.card;rr(PAD-12,y,W-PAD*2+24,h,22);ctx.fill();ctx.shadowColor="transparent";ctx.shadowBlur=0;ctx.shadowOffsetY=0;
+        ctx.fillStyle=C.brand;ctx.fillRect(PAD+6,y+24,6,26);txt(title,PAD+22,y+37,26,C.ink,700);} }
+    // 結算建議
+    let h=tx.length?96+tx.length*84:150;
+    card("結算建議（以"+clabel(trip.baseCurrency)+"計）",h);
+    if(on){ if(!tx.length) txt("🎉 全部結清，沒有人欠錢！",W/2,y+100,26,C.pos,700,"center");
+      tx.forEach((t,i)=>{const cy=y+100+i*84;
+        txt(fit(mn(t.from),150,28,700),PAD+10,cy,28,C.neg,700);
+        txt("→",PAD+170,cy,30,C.mute,400,"center");
+        txt(fit(mn(t.to),150,28,700),PAD+205,cy,28,C.pos,700);
+        txt(sym+" "+fmt(t.amt),W-PAD-6,cy,32,C.ink,700,"right");
+        if(i<tx.length-1){ctx.fillStyle=C.line;ctx.fillRect(PAD+6,cy+42,W-PAD*2-12,2);} }); }
+    y+=h+24;
+    // 支出比例
+    if(grand>0){ h=100+cats.length*78+70;
+      card("支出比例",h);
+      if(on){ cats.forEach((e,i)=>{const cid=e[0],v=e[1],c=catOf(cid),pct=Math.round(v/grand*100),cy=y+92+i*78;
+          txt(c.icon+" "+c.label,PAD+10,cy,25,C.ink,500);
+          txt(sym+fmt(v)+" · "+pct+"%",W-PAD-6,cy,24,C.ink,600,"right");
+          const bw=W-PAD*2-12; ctx.fillStyle="#e9f0ee";rr(PAD+6,cy+24,bw,14,7);ctx.fill();
+          ctx.fillStyle=catColor(cid);rr(PAD+6,cy+24,Math.max(14,bw*v/grand),14,7);ctx.fill(); });
+        ctx.fillStyle=C.line;ctx.fillRect(PAD+6,y+h-62,W-PAD*2-12,2);
+        txt("總計",PAD+10,y+h-30,24,C.mute,500); txt(sym+fmt(grand),W-PAD-6,y+h-30,30,C.brand,700,"right"); }
+      y+=h+24; }
+    // 借款
+    const loans=trip.expenses.filter(isLoan);
+    if(loans.length){ h=96+loans.length*58+46; card("借款／轉帳",h);
+      if(on){ loans.forEach((x,i)=>{const cy=y+92+i*58, v=toBase(x.amount*feeOf(trip,x),x.currency);
+          txt((x.date||"").slice(5).replace("-","/"),PAD+10,cy,21,C.mute,400);
+          txt(fit((x.desc||"借款／轉帳"),300,23,500),PAD+90,cy,23,C.ink,500);
+          txt(mn(x.payerId)+" 付",W-PAD-190,cy,21,C.mute,400,"right");
+          txt(sym+fmt(v),W-PAD-6,cy,24,C.ink,700,"right"); });
+        txt("已計入結算，但不算在總支出與支出比例內",PAD+10,y+h-28,19,C.mute,400); }
+      y+=h+24; }
+    // 每人明細
+    h=96+trip.members.length*108; card("每人明細",h);
+    if(on){ trip.members.forEach((m,i)=>{const cy=y+100+i*108, n=net[m.id]||0;
+        txt(fit(m.name,260,28,700),PAD+10,cy,28,C.ink,700);
+        txt((n>=0?"應收 ":"應付 ")+sym+fmt(Math.abs(n)),W-PAD-6,cy,30,n>=0?C.pos:C.neg,700,"right");
+        txt("付 "+sym+fmt(paid[m.id]||0)+"  ·  用 "+sym+fmt(spent[m.id]||0),PAD+10,cy+38,21,C.mute,400);
+        if(i<trip.members.length-1){ctx.fillStyle=C.line;ctx.fillRect(PAD+6,cy+64,W-PAD*2-12,2);} }); }
+    y+=h+24;
+    const d=new Date(); const ds2=d.getFullYear()+"/"+String(d.getMonth()+1).padStart(2,"0")+"/"+String(d.getDate()).padStart(2,"0");
+    if(on) txt("產生於 "+ds2+"  ·  刷卡已含手續費；借款／轉帳不算支出",W/2,y+20,19,C.mute,400,"center");
+    return y+56;
+  }
+  cv.width=W*SC; cv.height=100; ctx.scale(SC,SC);
+  const H=draw(false);
+  cv.width=W*SC; cv.height=H*SC; ctx.scale(SC,SC);
+  ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H);
+  draw(true);
+  const blob=await new Promise(r=>cv.toBlob(r,"image/png"));
+  if(!blob){toast("產生圖片失敗");return;}
+  const name="分帳_"+(trip.name||"旅程")+".png";
+  try{
+    const f=new File([blob],name,{type:"image/png"});
+    if(navigator.canShare&&navigator.canShare({files:[f]})&&matchMedia("(pointer:coarse)").matches){
+      await navigator.share({files:[f],title:trip.name||"同行PAY"}); toast("已分享 ✓"); return; }
+  }catch(e){ if(e&&e.name==="AbortError")return; }
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+  toast("已下載圖片 ✓");
+}
+
 /* ----- 結算 ----- */
 var openCats={}, openMems={};
 function settleHTML(){
@@ -1557,7 +1654,8 @@ function settleHTML(){
     +loanHTML
     +'<div class="card"><div class="card-title">每人明細</div>'+balHTML
       +'<div class="hint" style="margin-top:6px">點成員可看實際支出細目（含不分帳自費；借款／轉帳不算支出，刷卡已含手續費）</div></div>'
-    +'<button class="btn primary" data-act="export" style="width:100%;margin:4px 0 16px;font-size:16px;padding:16px;border-radius:16px">⬇︎ 匯出 Excel 報表</button>'
+    +'<button class="btn primary" data-act="export" style="width:100%;margin:4px 0 10px;font-size:16px;padding:16px;border-radius:16px">⬇︎ 匯出 Excel 報表</button>'
+    +'<button class="btn ghost" data-act="export-img" style="width:100%;margin:0 0 16px;font-size:16px;padding:16px;border-radius:16px">🖼️ 匯出圖片報表（可傳 LINE）</button>'
     +'<p class="hint" style="text-align:center;margin-bottom:16px">在 LINE／FB 內建瀏覽器可能無法存檔，建議用 Safari／Chrome 開啟</p>';
 }
 
