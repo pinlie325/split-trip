@@ -431,6 +431,11 @@ select.inp{margin-top:4px;-webkit-appearance:none;appearance:none;
 .setup{padding:40px 24px;max-width:480px;margin:0 auto;line-height:1.9}
 .setup code{background:var(--line2);padding:2px 6px;border-radius:5px;font-size:13px}
 
+.act-btn{display:flex;align-items:center;gap:14px;text-align:left;padding:12px 16px}
+.act-btn .ab-ico{font-size:34px;line-height:1;flex:0 0 44px;text-align:center}
+.act-btn .ab-txt{display:flex;flex-direction:column;gap:2px;min-width:0}
+.act-btn .ab-t{font-size:16px;font-weight:800}
+.act-btn .ab-d{font-size:12px;font-weight:500;opacity:.7}
 </style>
 </head>
 <body>
@@ -482,6 +487,7 @@ const GOOGLE_CLIENT_ID = '308401302175-l9ngu19857uc0j20lf0e5cggi794mrku.apps.goo
 const GOOGLE_API_KEY   = 'AIzaSyAs_FyFmbl4MVZuXy0XPgx0mfGpitiZiaI';   // 已限制：僅 Picker API、僅 pinlie325.github.io
 const GOOGLE_APP_ID    = '308401302175';   // Cloud 專案編號
 const ENABLE_DRIVE = false;   // 目前關閉：新旅程維持「6 碼代碼＋GAS」。要啟用 Google Drive 模式時改成 true
+const BACKUP_ON = !!GOOGLE_CLIENT_ID;   // 個人備份（備份到自己的 Drive）只需要用戶端 ID
 const DRIVE_MODE = ENABLE_DRIVE && !!(GOOGLE_CLIENT_ID && GOOGLE_API_KEY && GOOGLE_APP_ID);
 
 
@@ -560,6 +566,7 @@ const esc = s => String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&
 /* ---------------------------- 狀態 ---------------------------- */
 let trip=null, code=null, tab="ledger";
 let sheetEditing=null, sheetOpen=false;
+let gateBak=null;
 let gateMode="home", gateName="", gateNames=["",""], gateErr="", gateTrips=null, manageMode=false, gateView=[];
 let sessionPin=null, gatePrefill="";
 
@@ -712,6 +719,93 @@ async function driveSaveMerged(t){
     return null;
   }
 }
+
+/* ============ 備份／匯出／匯入（資料仍存在同步伺服器；這裡是給使用者自己留一份） ============ */
+function dstr(ms){ const d=new Date(ms); const p=n=>String(n).padStart(2,"0"); return d.getFullYear()+"/"+p(d.getMonth()+1)+"/"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes()); }
+function safeName(x){ return String(x||"旅程").replace(/[\\\/:*?"<>|]/g,"_"); }
+function backupPayload(t){ const c=JSON.parse(JSON.stringify(t)); delete c.ownerToken; return {app:"split-trip",v:1,exportedAt:Date.now(),trip:c}; }
+function downloadFile(name,text,type){
+  const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([text],{type:type||"application/json"}));
+  a.download=name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+}
+function exportBackupFile(t){
+  const d=new Date(), p=n=>String(n).padStart(2,"0");
+  downloadFile("同行PAY備份_"+safeName(t.name)+"_"+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+".json", JSON.stringify(backupPayload(t),null,1));
+}
+function parseBackup(text){
+  let o; try{ o=JSON.parse(text); }catch(e){ throw new Error("這個檔案不是有效的備份檔"); }
+  const t=(o&&o.app==="split-trip"&&o.trip)?o.trip:o;
+  if(!t||!Array.isArray(t.members)||!Array.isArray(t.expenses)) throw new Error("這不是同行PAY的備份檔");
+  return t;
+}
+/* 把備份合併進目前旅程：只增不刪，同一筆帳以較新者為準；成員、幣別取聯集 */
+function mergeImport(local,inc){
+  inc=normalizeTrip(JSON.parse(JSON.stringify(inc)));
+  const out=mergeTrips(local,inc);
+  const mm=new Map(); (local.members||[]).concat(inc.members||[]).forEach(m=>{ if(!mm.has(m.id)) mm.set(m.id,m); });
+  out.members=Array.from(mm.values());
+  const cm=new Map(); (local.currencies||[]).concat(inc.currencies||[]).forEach(c=>{ if(!cm.has(c.code)) cm.set(c.code,c); });
+  out.currencies=Array.from(cm.values());
+  out.rates=Object.assign({},inc.rates,local.rates);
+  out.baseCurrency=local.baseCurrency||inc.baseCurrency||null;
+  out.cardFee=local.cardFee; out.name=local.name; out.code=local.code;
+  if(local.ownerToken) out.ownerToken=local.ownerToken; else delete out.ownerToken;
+  return out;
+}
+async function importMergeInto(inc,src){
+  if(!confirm("要把"+src+"裡的「"+(inc.name||"旅程")+"」（"+inc.expenses.length+" 筆帳目）合併到目前這本帳嗎？\n・不會刪除目前的帳目\n・同一筆帳以較新的為準")) return;
+  const before=new Set(trip.expenses.map(e=>e.id));
+  const out=mergeImport(trip,inc);
+  const added=out.expenses.filter(e=>!before.has(e.id)).length;
+  await save(out);
+  toast("已合併，新增 "+added+" 筆帳目");
+}
+async function createFromImport(inc){
+  const t=normalizeTrip(JSON.parse(JSON.stringify(inc)));
+  const c=Math.random().toString(36).slice(2,6).toUpperCase()+Math.random().toString(36).slice(2,4).toUpperCase();
+  t.code=c; t.ownerToken=uid()+uid()+uid(); t.updatedAt=Date.now();
+  try{ localStorage.setItem("owner:"+c,t.ownerToken); }catch(e){}
+  code=c; try{localStorage.setItem("split-code",c);}catch(e){}
+  gateName=""; await save(t); showCodeReminder(c);
+}
+/* --- 備份到自己的 Google Drive（drive.file：只能碰本 App 建立的檔案）--- */
+const BAK_Q="appProperties has { key='app' and value='split-trip' } and trashed=false";
+function bakErr(e){
+  const m=(e&&e.message)||String(e);
+  if(m==="auth"||/popup|access_denied|auth/i.test(m)) return "Google 登入沒有完成。請允許彈出視窗，並在授權畫面按「允許」，再試一次。";
+  return m;
+}
+async function bakList(){
+  const r=await gfetch("https://www.googleapis.com/drive/v3/files?q="+encodeURIComponent(BAK_Q)+"&spaces=drive&orderBy=modifiedTime%20desc&pageSize=100&fields=files(id,name,modifiedTime,appProperties)");
+  if(!r.ok) throw new Error("讀取雲端備份清單失敗（"+r.status+"）");
+  return (await r.json()).files||[];
+}
+async function bakWrite(t){
+  const payload=JSON.stringify(backupPayload(t));
+  const f=(await bakList()).find(x=>x.appProperties&&x.appProperties.tripCode===t.code);
+  if(f){
+    const r=await gfetch("https://www.googleapis.com/upload/drive/v3/files/"+f.id+"?uploadType=media",
+      {method:"PATCH",headers:{"Content-Type":"application/json; charset=UTF-8"},body:payload});
+    if(!r.ok) throw new Error("備份失敗（"+r.status+"）");
+    return f.id;
+  }
+  const b="bak"+uid()+uid();
+  const meta={name:"同行PAY備份-"+safeName(t.name)+"-"+t.code+".json",mimeType:"application/json",description:"同行PAY 旅程備份檔，請勿修改或刪除",appProperties:{app:"split-trip",tripCode:t.code}};
+  const body="--"+b+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+JSON.stringify(meta)
+    +"\r\n--"+b+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+payload+"\r\n--"+b+"--";
+  const r=await gfetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
+    {method:"POST",headers:{"Content-Type":"multipart/related; boundary="+b},body});
+  const j=await r.json(); if(!j.id) throw new Error("備份失敗（"+r.status+"）");
+  return j.id;
+}
+async function bakRead(id){
+  const r=await gfetch("https://www.googleapis.com/drive/v3/files/"+id+"?alt=media");
+  if(!r.ok) throw new Error("讀取備份失敗（"+r.status+"）");
+  return parseBackup(await r.text());
+}
+function lastBak(c){ try{ return +localStorage.getItem("bak:"+c)||0; }catch(e){ return 0; } }
+function markBak(c){ try{ localStorage.setItem("bak:"+c,String(Date.now())); }catch(e){} }
+
 /* 本機旅程清單（沒有任何中央伺服器，各人只記自己有的旅程） */
 function regGet(){ try{return JSON.parse(localStorage.getItem("trip-registry")||"[]");}catch(e){return [];} }
 function regPut(t){
@@ -776,7 +870,8 @@ async function moveToDrive(){   // 舊版（GAS）旅程 → 複製到自己的 
   try{localStorage.setItem("split-code",id);}catch(e){}
   return id;
 }
-if(DRIVE_MODE){ ensureGis().catch(()=>{}); ensurePicker().catch(()=>{}); }   // 先載入，點按時才不會被瀏覽器擋彈窗
+if(DRIVE_MODE){ ensureGis().catch(()=>{}); ensurePicker().catch(()=>{}); }
+else if(BACKUP_ON){ ensureGis().catch(()=>{}); }   // 先載入，點按時才不會被瀏覽器擋彈窗
 
 function newTrip(c,name,members){
   return {code:c,name:name||"我們的旅程",baseCurrency:null,
@@ -902,8 +997,18 @@ function gateHTML(){
     inner=`
       <button class="btn primary" data-g="create">➕ 建立新旅程</button>
       <button class="btn ghost" data-g="join">${DRIVE_MODE?"🔑 用邀請連結／代碼加入":"🔑 用代碼加入"}</button>
+      <button class="btn ghost" data-g="import">📥 匯入／還原備份</button>
       ${DRIVE_MODE?`<p class="hint" style="text-align:center;margin:-2px 0 10px">☁ 新旅程會存在你自己的 Google Drive</p>`:""}
       ${listBlock}`;
+  }else if(gateMode==="import"){
+    inner=`
+      <p class="hint" style="margin-top:0">選擇之前匯出的備份檔，會建立成一個<b>新的旅程</b>（新代碼），原本的旅程不受影響。</p>
+      <button class="btn primary" data-g="pick-file">📁 選擇備份檔（.json）</button>
+      <input type="file" id="g-file" accept=".json,application/json" hidden />
+      ${BACKUP_ON?`<button class="btn ghost" data-g="bak-list">☁ 從我的 Google Drive 找備份</button>`:""}
+      ${gateBak?(gateBak.length?`<div class="trip-list">${gateBak.map((f,i)=>`<div class="trip-item"><button class="ti-tap" data-bak="${i}"><span class="ti-main"><span class="ti-name">${esc(f.name.replace(/^同行PAY備份-/,"").replace(/\.json$/,""))}</span><span class="ti-meta">備份時間 ${dstr(Date.parse(f.modifiedTime)||0)}</span></span><span class="ti-go">→</span></button></div>`).join("")}</div>`:`<p class="hint">這個 Google 帳號的雲端硬碟裡沒有備份。</p>`):""}
+      ${gateErr?`<div class="err">${esc(gateErr)}</div>`:""}
+      <button class="btn ghost" data-g="home">返回</button>`;
   }else if(gateMode==="join"){
     inner=`
       <label class="lbl">${DRIVE_MODE?"邀請連結（或舊版旅程代碼）":"旅程代碼"}</label>
@@ -956,6 +1061,18 @@ function bindGate(){
     if(full){trip=full;code=t.code;markMine(t.code);localStorage.setItem("split-code",t.code);render();}
     else alert("讀取失敗，請稍後再試。");
   });
+  const gfile=document.getElementById("g-file");
+  if(gfile) gfile.onchange=async()=>{
+    const f=gfile.files&&gfile.files[0]; gfile.value=""; if(!f) return;
+    try{ const inc=parseBackup(await f.text()); if(!confirm("要用「"+(inc.name||"旅程")+"」（"+inc.expenses.length+" 筆帳目）建立一個新旅程嗎？")) return; await createFromImport(inc); }
+    catch(e){ gateErr=(e&&e.message)||String(e); render(); }
+  };
+  document.querySelectorAll("[data-bak]").forEach(b=>b.onclick=async()=>{
+    const f=gateBak&&gateBak[+b.dataset.bak]; if(!f) return;
+    b.disabled=true;
+    try{ const inc=await bakRead(f.id); if(!confirm("要用「"+(inc.name||"旅程")+"」（"+inc.expenses.length+" 筆帳目）建立一個新旅程嗎？")){ b.disabled=false; return; } await createFromImport(inc); }
+    catch(e){ b.disabled=false; gateErr="還原失敗："+bakErr(e); render(); }
+  });
   document.querySelectorAll("[data-del]").forEach(b=>b.onclick=async()=>{
     const t=gateView[+b.dataset.del]; if(!t)return;
     if(!confirm(`管理者刪除「${t.name}」？\n此動作會把雲端的這份帳移到垃圾桶。`))return;
@@ -968,6 +1085,14 @@ function bindGate(){
     const g=b.dataset.g;
     if(g==="create"){gateMode="create";gateName="";gateNames=["",""];gateErr="";manageMode=false;render();}
     else if(g==="join"){gateMode="join";gateErr="";manageMode=false;render();}
+    else if(g==="import"){gateMode="import";gateErr="";gateBak=null;manageMode=false;render();}
+    else if(g==="pick-file"){ const gf=document.getElementById("g-file"); if(gf)gf.click(); }
+    else if(g==="bak-list"){
+      b.disabled=true; b.textContent="登入 Google…";
+      try{ await driveToken(true); gateBak=await bakList(); gateErr=""; }
+      catch(e){ gateErr="讀取失敗："+bakErr(e); }
+      render();
+    }
     else if(g==="home"){gateMode="home";gateErr="";gateTrips=null;manageMode=false;render();}
     else if(g==="manage"){
       if(manageMode){manageMode=false;sessionPin=null;render();return;}
@@ -1555,6 +1680,16 @@ function settingsHTML(){
     <p class="hint" style="margin-top:0">把這本帳複製到你自己的 Google Drive，之後資料就存在你的雲端，不再放在開發者的伺服器。搬完要請同行的人改用新的邀請連結加入。</p>
     <button class="btn ghost" data-act="move-drive">☁ 搬到我的 Google Drive</button>
   </div>`:""}`}
+  <div class="card"><div class="card-title">備份與還原</div>
+    <p class="hint" style="margin-top:0">帳目照常同步在伺服器；這裡讓你自己再留一份，換手機或誤刪時可以還原。</p>
+    <button class="btn ghost act-btn" data-act="export-json"><span class="ab-ico">📤</span><span class="ab-txt"><span class="ab-t">匯出成檔案</span><span class="ab-d">下載 .json 備份檔到這台裝置</span></span></button>
+    <button class="btn ghost act-btn" data-act="import-json"><span class="ab-ico">📥</span><span class="ab-txt"><span class="ab-t">從檔案匯入</span><span class="ab-d">選擇 .json 備份檔，合併到本旅程</span></span></button>
+    <input type="file" id="imp-file" accept=".json,application/json" hidden />
+    ${BACKUP_ON&&!isDriveCode(trip.code)?`<div style="height:1px;background:var(--line,#e5e7eb);margin:10px 0"></div>
+    <p class="hint" style="margin:0 0 8px">${lastBak(trip.code)?`上次備份到 Google Drive：${dstr(lastBak(trip.code))}`:"尚未備份到你的 Google Drive。"}　備份檔存在<b>你自己的</b>雲端硬碟，只有本 App 能存取它。</p>
+    <button class="btn ghost act-btn" data-act="bak-drive"><span class="ab-ico">☁️</span><span class="ab-txt"><span class="ab-t">備份到 Google Drive</span><span class="ab-d">存一份到你自己的雲端硬碟</span></span></button>
+    <button class="btn ghost act-btn" data-act="rest-drive"><span class="ab-ico">🕘</span><span class="ab-txt"><span class="ab-t">從 Google Drive 還原</span><span class="ab-d">讀回雲端備份，合併到本旅程</span></span></button>`:""}
+  </div>
   <div class="card"><div class="card-title">工具</div>
     <button class="btn ghost" data-act="reload">↻ 重新整理（載入最新資料／版本）</button>
     <div class="howto">
@@ -1668,6 +1803,31 @@ function bindSettings(){
       mv.textContent="搬移中…";
       const id=await moveToDrive(); render(); showInviteReminder(id); }
     catch(e){ mv.disabled=false; mv.textContent="☁ 搬到我的 Google Drive"; alert("搬移失敗："+(e&&e.message||e)); }
+  };
+  const bq=sel=>document.querySelector('[data-act="'+sel+'"]');
+  if(bq("export-json")) bq("export-json").onclick=()=>{ exportBackupFile(trip); toast("已下載備份檔 ✓"); };
+  if(bq("import-json")){
+    const imp=document.getElementById("imp-file");
+    bq("import-json").onclick=()=>imp.click();
+    imp.onchange=async()=>{
+      const f=imp.files&&imp.files[0]; imp.value=""; if(!f) return;
+      try{ await importMergeInto(parseBackup(await f.text()),"檔案「"+f.name+"」"); }catch(e){ alert(e&&e.message||e); }
+    };
+  }
+  if(bq("bak-drive")) bq("bak-drive").onclick=async()=>{
+    const b=bq("bak-drive"), old=b.innerHTML; b.disabled=true; b.textContent="登入 Google…";
+    try{ await driveToken(true); b.textContent="備份中…"; await bakWrite(trip); markBak(trip.code); toast("已備份到你的 Google Drive ✓"); render(); }
+    catch(e){ b.disabled=false; b.innerHTML=old; alert("備份失敗："+bakErr(e)); }
+  };
+  if(bq("rest-drive")) bq("rest-drive").onclick=async()=>{
+    const b=bq("rest-drive"), old=b.innerHTML; b.disabled=true; b.textContent="登入 Google…";
+    try{
+      await driveToken(true); b.textContent="尋找備份…";
+      const f=(await bakList()).find(x=>x.appProperties&&x.appProperties.tripCode===trip.code);
+      b.disabled=false; b.innerHTML=old;
+      if(!f){ alert("在這個 Google 帳號的雲端硬碟裡，找不到這本帳的備份。\n請確認登入的是當初備份用的同一個 Google 帳號。"); return; }
+      await importMergeInto(await bakRead(f.id),"Drive 備份（"+dstr(Date.parse(f.modifiedTime)||Date.now())+"）");
+    }catch(e){ b.disabled=false; b.innerHTML=old; alert("還原失敗："+bakErr(e)); }
   };
   const dt=document.querySelector('[data-act="delete-trip"]');
   if(dt)dt.onclick=async()=>{
