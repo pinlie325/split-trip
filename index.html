@@ -1609,9 +1609,14 @@ function settleHTML(){
 
   /* 每人實際支出細目：分帳分攤 + 不分帳自費（借款／轉帳不算支出） */
   function personItems(mid){
-    const shared=[], own=[];
+    const shared=[], own=[], loanIn=[], loanOut=[];
     trip.expenses.forEach(function(x){
-      if(isLoan(x))return;
+      if(isLoan(x)){
+        const a=shareMap(x)[mid]||0;
+        if(a>0) loanIn.push({e:x,orig:a,v:toBase(a*factor(x),x.currency)});
+        if(x.payerId===mid){ const l=x.amount-a; if(l>0) loanOut.push({e:x,orig:l,v:toBase(l*factor(x),x.currency)}); }
+        return;
+      }
       if(x.splitType==="none"){
         if(x.payerId===mid) own.push({e:x,orig:x.amount,v:toBase(x.amount*factor(x),x.currency)});
       }else{
@@ -1620,8 +1625,8 @@ function settleHTML(){
       }
     });
     const byDate=function(a,b){return (a.e.date||"").localeCompare(b.e.date||"");};
-    shared.sort(byDate); own.sort(byDate);
-    return {shared:shared,own:own};
+    shared.sort(byDate); own.sort(byDate); loanIn.sort(byDate); loanOut.sort(byDate);
+    return {shared:shared,own:own,loanIn:loanIn,loanOut:loanOut};
   }
   function itemRows(list){
     return list.map(function(it){
@@ -1635,13 +1640,18 @@ function settleHTML(){
   const sumOf=function(list){return list.reduce(function(t,it){return t+it.v;},0);};
   const balHTML=trip.members.map(function(m){
     const n=net[m.id]||0;
-    const pi=personItems(m.id), sS=sumOf(pi.shared), sO=sumOf(pi.own), open=!!openMems[m.id];
+    const pi=personItems(m.id), sS=sumOf(pi.shared), sO=sumOf(pi.own), sLI=sumOf(pi.loanIn), sLO=sumOf(pi.loanOut), open=!!openMems[m.id];
     const detail=
       (pi.shared.length?'<div class="pd-sec">分帳分攤 <span class="num">'+sym+fmt(sS)+'</span></div>'+itemRows(pi.shared):'')
       +(pi.own.length?'<div class="pd-sec">不分帳（自費） <span class="num">'+sym+fmt(sO)+'</span></div>'+itemRows(pi.own):'')
+      +(pi.loanIn.length?'<div class="pd-sec">借入（需償還，計入結算「用」） <span class="num">'+sym+fmt(sLI)+'</span></div>'+itemRows(pi.loanIn):'')
+      +(pi.loanOut.length?'<div class="pd-sec">借出（可收回，已含在「付」） <span class="num">'+sym+fmt(sLO)+'</span></div>'+itemRows(pi.loanOut):'')
       +(pi.shared.length||pi.own.length
         ?'<div class="pd-total">實際支出合計 <span class="num">'+sym+fmt(sS+sO)+'</span></div>'
-        :'<div class="hint" style="padding:6px 0">沒有支出紀錄</div>');
+        :'<div class="hint" style="padding:6px 0">沒有支出紀錄</div>')
+      +'<div style="border-top:1px dashed #cfd9d6;margin-top:8px;padding-top:7px;font-size:13px;font-weight:800;text-align:right">結算對帳：付 <span class="num">'+sym+fmt(paid[m.id]||0)+'</span> − 用 <span class="num">'+sym+fmt(spent[m.id]||0)+'</span>'
+        +'<div class="hint" style="margin-top:2px">用 ＝ 分帳分攤 '+sym+fmt(sS)+(sLI?' ＋ 借入 '+sym+fmt(sLI):'')+'（不分帳自費不計）</div>'
+        +'<div class="num '+(n>=0?"pos":"neg")+'" style="margin-top:2px">＝ '+(n>=0?"應收 ":"應付 ")+sym+fmt(Math.abs(n))+'</div></div>';
     return '<div class="bal-wrap'+(open?' open':'')+'" data-mid="'+esc(m.id)+'">'
       +'<div class="bal" data-act="bal-toggle"><span class="bal-name"><span class="cb-arrow">▸</span> '+esc(m.name)+'</span><span class="bal-nums">'
       +'<span class="bal-detail num">付 '+sym+fmt(paid[m.id]||0)+' · 用 '+sym+fmt(spent[m.id]||0)+'</span>'
